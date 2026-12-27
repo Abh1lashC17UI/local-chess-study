@@ -1,0 +1,40 @@
+# Local UCI engine binaries (keep README.md tracked)
+Engines/*
+!Engines/README.md
+
+# Legacy local Stockfish copy outside Engines/ (if present)
+/stockfish/
+
+# Compiled Sphinx documentation output (keep docs/ source files tracked)
+docs/_build/
+
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python bytecode and tool caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging and build artifacts
+build/
+dist/
+*.egg-info/
+
+# Local user settings if placed inside the repository
+settings.json
+*.local.json
+
+# Logs
+*.log
+
+# OS and editor clutter
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
