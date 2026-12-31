@@ -116,6 +116,135 @@ def format_move_token(board: chess.Board, move: chess.Move, *, force_number: boo
 
 
 @dataclass(frozen=True, slots=True)
+class NodePreviewState:
+    """Board snapshot and highlight metadata for previewing a PGN move node.
+
+    :param board: Fresh ``chess.Board`` copy at the node position.
+    :param last_move: Move leading into the node, or ``None`` at the root node.
+    :param label: Short display caption (e.g. ``"2. Nf3"``, ``"1... c5"``, or ``"Start"``).
+    :param is_root: ``True`` when the node is the starting root node.
+    """
+
+    board: chess.Board
+    last_move: chess.Move | None
+    label: str
+    is_root: bool
+
+
+def get_node_preview_state(node: chess.pgn.GameNode) -> NodePreviewState:
+    """Build a non-mutating preview snapshot for *node*.
+
+    Computes the position *after* *node*'s move without modifying any active
+    :class:`GameSession` or game tree.
+
+    :param node: PGN node to preview.
+    :returns: :class:`NodePreviewState` holding board copy, move highlight, and label.
+    """
+    board_after = node.board()
+    if node.parent is None or node.move is None:
+        return NodePreviewState(
+            board=board_after,
+            last_move=None,
+            label="Start",
+            is_root=True,
+        )
+    parent_board = node.parent.board()
+    label = format_move_token(parent_board, node.move, force_number=True)
+    return NodePreviewState(
+        board=board_after,
+        last_move=node.move,
+        label=label,
+        is_root=False,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class VariationOption:
+    """Display metadata for a single candidate continuation at a branch node.
+
+    :param index: Zero-based index inside ``parent.variations``.
+    :param choice_number: One-based shortcut number (``1`` = main variation).
+    :param node: Target child node reached by selecting this variation.
+    :param move_label: Formatted move number and SAN token (e.g. ``"1... c5"``).
+    :param nags_text: Concatenated NAG glyphs attached to *node*.
+    :param is_main: ``True`` for index ``0`` (main variation).
+    :param comment_snippet: Single-line truncated comment text with shape tags stripped.
+    """
+
+    index: int
+    choice_number: int
+    node: chess.pgn.ChildNode
+    move_label: str
+    nags_text: str
+    is_main: bool
+    comment_snippet: str
+
+
+def _truncate_comment_snippet(comment: str, max_chars: int = 56) -> str:
+    """Strip PGN shape tags, collapse whitespace to one line, and truncate cleanly."""
+    plain = " ".join(strip_annotations(comment).split())
+    if not plain:
+        return ""
+    if len(plain) <= max_chars:
+        return plain
+    if max_chars <= 3:
+        return plain[:max_chars]
+    return plain[: max_chars - 3].rstrip() + "..."
+
+
+def list_variation_options(
+    node: chess.pgn.GameNode,
+    *,
+    max_comment_chars: int = 56,
+) -> tuple[VariationOption, ...]:
+    """Enumerate all candidate child moves branching from *node* in order.
+
+    :param node: Parent game node whose child variations are inspected.
+    :param max_comment_chars: Maximum length for each variation's comment snippet.
+    :returns: Ordered tuple of :class:`VariationOption` objects.
+    """
+    if not node.variations:
+        return ()
+    board = node.board()
+    options: list[VariationOption] = []
+    for idx, child in enumerate(node.variations):
+        options.append(
+            VariationOption(
+                index=idx,
+                choice_number=idx + 1,
+                node=child,
+                move_label=format_move_token(board, child.move, force_number=True),
+                nags_text=format_nags(child.nags),
+                is_main=(idx == 0),
+                comment_snippet=_truncate_comment_snippet(child.comment, max_comment_chars),
+            )
+        )
+    return tuple(options)
+
+
+def resolve_variation_choice(
+    node: chess.pgn.GameNode,
+    choice_number: int | None = None,
+) -> chess.pgn.ChildNode | None:
+    """Resolve a 1-based variation choice from *node* to its target child node.
+
+    - Returns ``None`` when *node* has no child variations.
+    - Returns ``node.variations[choice_number - 1]`` when ``1 <= choice_number <= N``.
+    - Falls back to the main variation (``node.variations[0]``) when *choice_number*
+      is ``None`` or outside ``1..N`` (for example, pressing ``4`` when 3 exist).
+
+    :param node: Current branching or non-branching game node.
+    :param choice_number: Optional 1-based user shortcut index.
+    :returns: Selected ``chess.pgn.ChildNode``, or ``None`` for a leaf node.
+    """
+    if not node.variations:
+        return None
+    if choice_number is not None and 1 <= choice_number <= len(node.variations):
+        return node.variations[choice_number - 1]
+    return node.variations[0]
+
+
+@dataclass(frozen=True, slots=True)
 class MoveTreeEntry:
     """Single row in a linearized, UI-ready variation tree representation.
 

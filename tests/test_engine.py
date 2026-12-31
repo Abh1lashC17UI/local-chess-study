@@ -412,9 +412,9 @@ def test_engine_panel_columns_clickable_pv_hover_and_overlays(tmp_path: Path) ->
     from PySide6.QtGui import QPixmap
     from PySide6.QtWidgets import QApplication, QHeaderView
 
+    from chess_study.ui.board_preview import compute_popup_position, compute_pv_prefix_board
     from chess_study.ui.board_widget import get_piece_renderers
     from chess_study.ui.engine_panel import MAX_PV_WRAPPED_LINES, EnginePanel, parse_pv_href
-    from chess_study.ui.pv_preview import compute_popup_position, compute_pv_prefix_board
 
     app = QApplication.instance() or QApplication([])
     assert app is not None

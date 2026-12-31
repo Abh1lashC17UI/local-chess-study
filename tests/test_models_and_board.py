@@ -17,6 +17,7 @@ from chess_study.core.models import (
     build_move_tree_entries,
     format_nag,
     format_nags,
+    get_node_preview_state,
 )
 from chess_study.core.pgn_io import read_pgn_text
 
@@ -224,6 +225,31 @@ def test_insert_pv_prefix_walks_existing_and_tracks_dirty() -> None:
     assert [v.move.uci() for v in e5_node.variations] == ["g1f3", "f1c4"]
 
 
+def test_get_node_preview_state_does_not_mutate_session() -> None:
+    session = GameSession(chess.pgn.Game())
+    session.play_move(chess.Move.from_uci("e2e4"))
+    session.play_move(chess.Move.from_uci("c7c5"))
+    c5_node = session.current_node
+    session.go_start()
+    session.clear_dirty()
+
+    root_preview = get_node_preview_state(session.game)
+    assert root_preview.is_root is True
+    assert root_preview.last_move is None
+    assert root_preview.label == "Start"
+
+    c5_preview = get_node_preview_state(c5_node)
+    assert c5_preview.is_root is False
+    assert c5_preview.last_move == chess.Move.from_uci("c7c5")
+    assert c5_preview.last_move.from_square == chess.C7
+    assert c5_preview.last_move.to_square == chess.C5
+    assert c5_preview.label == "1... c5"
+    assert c5_preview.board.piece_at(chess.C5) == chess.Piece(chess.PAWN, chess.BLACK)
+    # Active session remains untouched at root and clean.
+    assert session.current_node is session.game
+    assert session.dirty is False
+
+
 def test_study_document_add_and_reset() -> None:
     doc = StudyDocument()
     assert doc.is_dirty is False
@@ -332,6 +358,78 @@ def test_board_engine_overlay_arrows_are_transient() -> None:
     assert board_widget._best_move_arrow is None
     assert board_widget._threat_arrow is None
     assert board_widget._annotations == user_ann
+
+
+def test_move_tree_hover_preview_lifecycle_and_shared_cache() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QPoint, QRect, QSize, Qt, QUrl
+    from PySide6.QtWidgets import QApplication
+
+    from chess_study.ui.board_preview import compute_popup_position
+    from chess_study.ui.board_widget import get_piece_renderers
+    from chess_study.ui.move_tree import MoveTreeWidget
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    # Popup respects avoid_rect without overlapping it.
+    screen = QRect(0, 0, 1280, 720)
+    avoid = QRect(900, 100, 260, 220)
+    pos = compute_popup_position(
+        QPoint(900, 180),
+        QSize(224, 248),
+        screen,
+        offset=14,
+        avoid_rect=avoid,
+    )
+    assert pos.x() + 224 <= avoid.left()
+
+    game = read_pgn_text("1. e4 e5 (1... c5 2. Nf3) 2. Nf3 Nc6 *").games[0]
+    widget = MoveTreeWidget()
+    widget.set_game_state(game, game, "", frozenset(), rebuild_tree=True)
+    widget.set_board_flipped(True)
+
+    # Reuses shared SVG cache and non-activating tooltip flags.
+    assert widget._preview._renderers is get_piece_renderers()
+    flags = widget._preview.windowFlags()
+    assert bool(flags & Qt.WindowType.ToolTip)
+    assert bool(flags & Qt.WindowType.FramelessWindowHint)
+    assert bool(flags & Qt.WindowType.WindowDoesNotAcceptFocus)
+    assert widget._preview.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    assert widget._preview.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    selected: list[object] = []
+    widget.node_selected.connect(selected.append)
+
+    # Hovering root hides preview.
+    widget._on_anchor_highlighted(QUrl("node:0"))
+    assert widget._preview.isVisible() is False
+
+    # Hovering move node shows preview with matching orientation without selecting node.
+    widget._on_anchor_highlighted(QUrl("node:1"))  # 1. e4
+    assert widget._preview.isVisible() is True
+    assert widget._preview._flipped is True
+    assert widget._preview._last_move == chess.Move.from_uci("e2e4")
+    assert selected == []
+    assert widget._active_node is game
+
+    # Empty URL (mouse left link) hides preview immediately.
+    widget._on_anchor_highlighted(QUrl(""))
+    assert widget._preview.isVisible() is False
+
+    # Clicking hides preview and emits node_selected.
+    widget._on_anchor_highlighted(QUrl("node:2"))
+    assert widget._preview.isVisible() is True
+    widget._on_anchor_clicked(QUrl("node:2"))
+    assert widget._preview.isVisible() is False
+    assert len(selected) == 1
+
+    # Game change hides preview immediately.
+    widget._on_anchor_highlighted(QUrl("node:1"))
+    assert widget._preview.isVisible() is True
+    other_game = read_pgn_text("1. d4 d5 *").games[0]
+    widget.set_game_state(other_game, other_game, "", frozenset(), rebuild_tree=False)
+    assert widget._preview.isVisible() is False
 
 
 def test_board_click_drag_and_right_click_annotations(

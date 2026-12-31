@@ -6,7 +6,7 @@ import html
 
 import chess.pgn
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtGui import QColor, QCursor, QHideEvent, QKeyEvent, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QSplitter,
     QTextBrowser,
+    QTextEdit,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -23,6 +24,12 @@ from chess_study.core.models import (
     COMMON_NAG_BUTTONS,
     MoveTreeEntry,
     build_move_tree_entries,
+    get_node_preview_state,
+)
+from chess_study.ui.board_preview import (
+    BoardPreviewPopup,
+    ViewportLeaveFilter,
+    index_anchor_spans,
 )
 
 _EDITOR_PROTECTED_KEYS: frozenset[int] = frozenset(
@@ -183,6 +190,7 @@ class MoveTreeWidget(QWidget):
     nag_toggled = Signal(int)
     promote_requested = Signal(object, bool)
     delete_requested = Signal(object)
+    _viewport_left = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         """Initialize the variation browser, NAG toggle bar, and comment editor.
@@ -195,6 +203,12 @@ class MoveTreeWidget(QWidget):
         self._last_game: chess.pgn.Game | None = None
         self._active_node: chess.pgn.GameNode | None = None
         self._updating_comment = False
+        self._board_flipped = False
+        self._anchor_spans: dict[str, tuple[int, int]] = {}
+        self._hovered_href = ""
+
+        self._preview = BoardPreviewPopup(self)
+        self._viewport_left.connect(self.hide_preview)
 
         self._tree_label = QLabel("Moves & Variations", self)
         label_font = self._tree_label.font()
@@ -204,9 +218,14 @@ class MoveTreeWidget(QWidget):
         self._browser = QTextBrowser(self)
         self._browser.setOpenLinks(False)
         self._browser.setOpenExternalLinks(False)
+        self._browser.setMouseTracking(True)
         self._browser.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._browser.anchorClicked.connect(self._on_anchor_clicked)
+        self._browser.highlighted.connect(self._on_anchor_highlighted)
+        self._browser.verticalScrollBar().valueChanged.connect(self.hide_preview)
         self._browser.customContextMenuRequested.connect(self._on_context_menu)
+        self._leave_filter = ViewportLeaveFilter(self._viewport_left.emit, self._browser)
+        self._browser.viewport().installEventFilter(self._leave_filter)
 
         self._nag_buttons: dict[int, QToolButton] = {}
         nag_row = QHBoxLayout()
@@ -261,6 +280,29 @@ class MoveTreeWidget(QWidget):
         layout.setContentsMargins(6, 6, 6, 6)
         layout.addWidget(splitter, 1)
 
+    def set_board_flipped(self, flipped: bool) -> None:
+        """Keep the move-hover preview mini-board oriented with the main board.
+
+        :param flipped: ``True`` when Black is displayed at the bottom.
+        """
+        self._board_flipped = flipped
+        self._preview.set_flipped(flipped)
+
+    def hide_preview(self) -> None:
+        """Immediately hide the floating hover preview and clear hover highlight."""
+        self._hovered_href = ""
+        self._browser.setExtraSelections([])
+        if self._preview.isVisible():
+            self._preview.hide()
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        """Hide any open preview popup when this widget is hidden.
+
+        :param event: Qt hide event.
+        """
+        self.hide_preview()
+        super().hideEvent(event)
+
     def _is_dark_palette(self) -> bool:
         return self.palette().base().color().lightness() < 128
 
@@ -274,11 +316,16 @@ class MoveTreeWidget(QWidget):
             dark_mode=self._is_dark_palette(),
         )
         self._node_map = node_map
-        self._browser.setHtml(html_doc)
-        if scroll_to_active and active_anchor:
-            self._browser.scrollToAnchor(active_anchor)
-        else:
-            scrollbar.setValue(prev_scroll)
+        scrollbar.blockSignals(True)
+        try:
+            self._browser.setHtml(html_doc)
+            if scroll_to_active and active_anchor:
+                self._browser.scrollToAnchor(active_anchor)
+            else:
+                scrollbar.setValue(prev_scroll)
+        finally:
+            scrollbar.blockSignals(False)
+        self._anchor_spans = index_anchor_spans(self._browser, "node:")
 
     def set_game_state(
         self,
@@ -300,7 +347,9 @@ class MoveTreeWidget(QWidget):
         :param scroll_to_active: If ``True``, scroll the active move anchor into view.
         """
         self._tree_refresh_timer.stop()
-        if rebuild_tree or game is not self._last_game:
+        game_changed = game is not self._last_game
+        if rebuild_tree or game_changed:
+            self.hide_preview()
             self._entries = build_move_tree_entries(game)
             self._last_game = game
         self._active_node = active_node
@@ -342,12 +391,65 @@ class MoveTreeWidget(QWidget):
             return None
         return self._node_map.get(idx)
 
+    def _apply_hover_highlight(self, href: str) -> None:
+        """Highlight the hovered move anchor using ``ExtraSelection`` without relayout."""
+        span = self._anchor_spans.get(href)
+        if span is None:
+            self._browser.setExtraSelections([])
+            return
+        start, end = span
+        cursor = self._browser.textCursor()
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+
+        fmt = QTextCharFormat()
+        bg = QColor("#2d5a88") if self._is_dark_palette() else QColor("#cfe5ff")
+        fg = QColor("#ffffff") if self._is_dark_palette() else QColor("#0b2e59")
+        fmt.setBackground(bg)
+        fmt.setForeground(fg)
+
+        sel = QTextEdit.ExtraSelection()
+        sel.cursor = cursor
+        sel.format = fmt
+        self._browser.setExtraSelections([sel])
+
+    def _on_anchor_highlighted(self, url: QUrl) -> None:
+        """Show the non-mutating hover preview mini-board for a move anchor."""
+        href = url.toString()
+        if not href:
+            self.hide_preview()
+            return
+        node = self._node_from_url_string(href)
+        if node is None:
+            self.hide_preview()
+            return
+        preview = get_node_preview_state(node)
+        if preview.is_root or preview.last_move is None:
+            self.hide_preview()
+            return
+
+        self._hovered_href = href
+        self._apply_hover_highlight(href)
+
+        cursor_pos = QCursor.pos()
+        panel_left = self._browser.mapToGlobal(QPoint(0, 0)).x()
+        anchor_pos = QPoint(panel_left, cursor_pos.y())
+        self._preview.show_position(
+            preview.board,
+            last_move=preview.last_move,
+            caption=preview.label,
+            flipped=self._board_flipped,
+            anchor_pos=anchor_pos,
+        )
+
     def _on_anchor_clicked(self, url: QUrl) -> None:
+        self.hide_preview()
         node = self._node_from_url_string(url.toString())
         if node is not None:
             self.node_selected.emit(node)
 
     def _on_context_menu(self, pos: QPoint) -> None:
+        self.hide_preview()
         anchor = self._browser.anchorAt(pos)
         node = self._node_from_url_string(anchor)
         if node is None or node.parent is None:

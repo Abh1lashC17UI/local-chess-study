@@ -1,13 +1,18 @@
-"""Floating non-activating mini-board preview popup for hovered engine PV moves."""
+"""Shared floating non-activating mini-board preview popup and hover helpers.
+
+Reused across the engine PV table, PGN move tree, and variation chooser so all
+hover previews share a single widget implementation and the process-wide
+``QSvgRenderer`` piece-SVG cache from :mod:`chess_study.ui.board_widget`.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import chess
-from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPaintEvent, QPen
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QTextBrowser, QWidget
 
 from chess_study.ui.board_widget import (
     BoardGeometry,
@@ -55,24 +60,30 @@ def compute_popup_position(
     available_geom: QRect,
     *,
     offset: int = 14,
+    avoid_rect: QRect | None = None,
 ) -> QPoint:
     """Place a popup beside *anchor_pos* and clamp strictly within *available_geom*.
 
-    Prefers appearing to the left of *anchor_pos* so the right-hand engine panel
-    stays unobstructed; falls back to the right when space on the left is tight.
+    Prefers appearing to the left of *anchor_pos* (or *avoid_rect* when provided)
+    so right-hand panes and chooser lists stay unobstructed; falls back to the
+    right side when space on the left is insufficient.
 
     :param anchor_pos: Global reference point (typically panel left edge + cursor Y).
     :param popup_size: Dimensions of the floating preview window.
     :param available_geom: Usable geometry of the target display screen.
-    :param offset: Horizontal gap in pixels between anchor and popup.
+    :param offset: Horizontal gap in pixels between anchor/avoid rect and popup.
+    :param avoid_rect: Optional global rectangle the popup should not overlap.
     :returns: Clamped global top-left coordinate for the popup.
     """
     w = popup_size.width()
     h = popup_size.height()
 
-    x = anchor_pos.x() - w - offset
+    left_edge = avoid_rect.left() if avoid_rect is not None else anchor_pos.x()
+    right_edge = avoid_rect.right() + 1 if avoid_rect is not None else anchor_pos.x()
+
+    x = left_edge - w - offset
     if x < available_geom.left():
-        x = anchor_pos.x() + offset
+        x = right_edge + offset
     y = anchor_pos.y() - h // 2
 
     max_x = max(available_geom.left(), available_geom.right() - w + 1)
@@ -82,8 +93,67 @@ def compute_popup_position(
     return QPoint(x, y)
 
 
-class PvPreviewPopup(QWidget):
-    """Borderless, mouse-transparent mini-board previewing a hovered engine PV move."""
+def index_anchor_spans(
+    browser: QTextBrowser,
+    href_prefix: str,
+) -> dict[str, tuple[int, int]]:
+    """Collect document character spans for all anchor links matching *href_prefix*.
+
+    :param browser: Populated ``QTextBrowser`` widget whose document is scanned.
+    :param href_prefix: Link prefix to index (for example ``"pv:"`` or ``"node:"``).
+    :returns: Mapping from full anchor ``href`` string to ``(start_pos, end_pos)``.
+    """
+    spans: dict[str, tuple[int, int]] = {}
+    doc = browser.document()
+    block = doc.begin()
+    while block.isValid():
+        it = block.begin()
+        while not it.atEnd():
+            fragment = it.fragment()
+            if fragment.isValid():
+                href = fragment.charFormat().anchorHref()
+                if href.startswith(href_prefix):
+                    start = fragment.position()
+                    end = start + fragment.length()
+                    if href in spans:
+                        spans[href] = (spans[href][0], end)
+                    else:
+                        spans[href] = (start, end)
+            it += 1
+        block = block.next()
+    return spans
+
+
+class ViewportLeaveFilter(QObject):
+    """Invoke a callback immediately when the mouse leaves a watched viewport.
+
+    :param on_leave: Zero-argument callback triggered on ``QEvent.Type.Leave``.
+    :param parent: Optional parent ``QObject``.
+    """
+
+    def __init__(self, on_leave: Callable[[], None], parent: QObject | None = None) -> None:
+        """Initialize the viewport leave filter.
+
+        :param on_leave: Callback executed when a ``Leave`` event arrives.
+        :param parent: Optional parent ``QObject``.
+        """
+        super().__init__(parent)
+        self._on_leave = on_leave
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        """Trigger :attr:`_on_leave` on ``QEvent.Type.Leave``.
+
+        :param watched: Watched viewport object.
+        :param event: Incoming Qt event.
+        :returns: Result from ``super().eventFilter(watched, event)``.
+        """
+        if event.type() == QEvent.Type.Leave:
+            self._on_leave()
+        return super().eventFilter(watched, event)
+
+
+class BoardPreviewPopup(QWidget):
+    """Borderless, mouse-transparent mini-board previewing a hovered chess move."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         """Initialize the non-activating tooltip popup using the shared SVG sprite cache.
@@ -121,18 +191,20 @@ class PvPreviewPopup(QWidget):
         self,
         board: chess.Board,
         *,
-        last_move: chess.Move,
+        last_move: chess.Move | None,
         caption: str,
         flipped: bool,
         anchor_pos: QPoint,
+        avoid_rect: QRect | None = None,
     ) -> None:
-        """Display *board* after *last_move* near *anchor_pos* without stealing focus.
+        """Display *board* near *anchor_pos* without stealing focus or blocking input.
 
         :param board: Position reached after playing *last_move*.
-        :param last_move: Move highlighted on the preview board.
-        :param caption: Short header text (e.g. ``"PV #1: 2. Nf3"``).
+        :param last_move: Optional move highlighted on the preview board.
+        :param caption: Short header text (e.g. ``"PV #1: 2. Nf3"`` or ``"2. Nf3"``).
         :param flipped: Board orientation matching the main board.
         :param anchor_pos: Global reference point used for screen-clamped placement.
+        :param avoid_rect: Optional global rectangle the popup should not overlap.
         """
         self._board = board.copy(stack=False)
         self._last_move = last_move
@@ -141,7 +213,12 @@ class PvPreviewPopup(QWidget):
 
         screen = QGuiApplication.screenAt(anchor_pos) or QGuiApplication.primaryScreen()
         if screen is not None:
-            target = compute_popup_position(anchor_pos, self.size(), screen.availableGeometry())
+            target = compute_popup_position(
+                anchor_pos,
+                self.size(),
+                screen.availableGeometry(),
+                avoid_rect=avoid_rect,
+            )
             self.move(target)
 
         self.update()

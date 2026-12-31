@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import chess
-from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QUrl, Signal
+from PySide6.QtCore import QPoint, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QCursor, QHideEvent, QResizeEvent, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -60,7 +60,12 @@ from chess_study.core.engine_discovery import (
     default_engines_dir,
     discover_and_register_engines,
 )
-from chess_study.ui.pv_preview import PvPreviewPopup, compute_pv_prefix_board
+from chess_study.ui.board_preview import (
+    BoardPreviewPopup,
+    ViewportLeaveFilter,
+    compute_pv_prefix_board,
+    index_anchor_spans,
+)
 
 MAX_PV_WRAPPED_LINES = 3
 _PV_CELL_VPAD = 6
@@ -134,42 +139,6 @@ def parse_pv_href(raw: str) -> tuple[int, int] | None:
     if line_idx < 0 or move_idx < 0:
         return None
     return (line_idx, move_idx)
-
-
-def _index_anchor_spans(browser: QTextBrowser) -> dict[str, tuple[int, int]]:
-    """Collect document character spans for all ``pv:`` anchor links inside *browser*."""
-    spans: dict[str, tuple[int, int]] = {}
-    doc = browser.document()
-    block = doc.begin()
-    while block.isValid():
-        it = block.begin()
-        while not it.atEnd():
-            fragment = it.fragment()
-            if fragment.isValid():
-                href = fragment.charFormat().anchorHref()
-                if href.startswith("pv:"):
-                    start = fragment.position()
-                    end = start + fragment.length()
-                    if href in spans:
-                        spans[href] = (spans[href][0], end)
-                    else:
-                        spans[href] = (start, end)
-            it += 1
-        block = block.next()
-    return spans
-
-
-class _ViewportLeaveFilter(QObject):
-    """Hide floating preview immediately when cursor leaves a PV cell viewport."""
-
-    def __init__(self, on_leave: Callable[[], None], parent: QObject | None = None) -> None:
-        super().__init__(parent)
-        self._on_leave = on_leave
-
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if event.type() == QEvent.Type.Leave:
-            self._on_leave()
-        return super().eventFilter(watched, event)
 
 
 class EngineManagerDialog(QDialog):
@@ -451,14 +420,14 @@ class EnginePanel(QWidget):
         self._threat_info = ThreatInfo(status="off")
         self._pv_browsers: list[QTextBrowser] = []
         self._anchor_spans_by_row: list[dict[str, tuple[int, int]]] = []
-        self._leave_filters: list[_ViewportLeaveFilter] = []
+        self._leave_filters: list[ViewportLeaveFilter] = []
         self._hovered_row = -1
         self._hovered_href = ""
 
         self._last_emitted_best: chess.Move | None = None
         self._last_emitted_threat: chess.Move | None = None
 
-        self._preview = PvPreviewPopup(self)
+        self._preview = BoardPreviewPopup(self)
 
         header_row = QHBoxLayout()
         header_row.setContentsMargins(0, 0, 0, 0)
@@ -1026,7 +995,7 @@ class EnginePanel(QWidget):
         )
         browser.anchorClicked.connect(self._on_anchor_clicked)
         browser.highlighted.connect(self._on_anchor_highlighted)
-        leave_filter = _ViewportLeaveFilter(self._viewport_left.emit, browser)
+        leave_filter = ViewportLeaveFilter(self._viewport_left.emit, browser)
         browser.viewport().installEventFilter(leave_filter)
         self._leave_filters.append(leave_filter)
         return browser
@@ -1114,7 +1083,7 @@ class EnginePanel(QWidget):
             tokens = _resolve_line_tokens(line, snap_board)
             browser = self._pv_browsers[row]
             browser.setHtml(render_pv_cell_html(row, tokens, dark_mode=dark_mode))
-            self._anchor_spans_by_row[row] = _index_anchor_spans(browser)
+            self._anchor_spans_by_row[row] = index_anchor_spans(browser, "pv:")
             self._fit_row_height(row)
 
         if self._hovered_href and not self._show_preview_for_href(self._hovered_href):
@@ -1177,6 +1146,10 @@ class EnginePanel(QWidget):
             anchor_pos=anchor_pos,
         )
         return True
+
+    def hide_preview(self) -> None:
+        """Immediately dismiss the floating PV hover preview and clear highlights."""
+        self._hide_preview()
 
     def _hide_preview(self) -> None:
         self._hovered_row = -1

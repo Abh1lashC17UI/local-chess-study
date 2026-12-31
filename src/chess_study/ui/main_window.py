@@ -6,27 +6,43 @@ from pathlib import Path
 
 import chess
 import chess.pgn
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt
+from PySide6.QtGui import QAction, QCloseEvent, QKeyEvent, QKeySequence, QMouseEvent
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
     QDialog,
     QFileDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QSplitter,
     QStatusBar,
+    QTextEdit,
     QToolBar,
 )
 
 from chess_study.core.annotations import NodeAnnotations
-from chess_study.core.models import StudyDocument
+from chess_study.core.models import StudyDocument, resolve_variation_choice
 from chess_study.core.pgn_io import read_pgn_file, write_pgn_file
 from chess_study.ui.board_widget import BoardWidget
 from chess_study.ui.engine_panel import EnginePanel
 from chess_study.ui.game_list import GameListWidget
 from chess_study.ui.move_tree import MoveTreeWidget
 from chess_study.ui.setup_dialog import SetupBoardDialog
+from chess_study.ui.variation_chooser import VariationChooserPopup
+
+
+def _is_text_or_modal_focused() -> bool:
+    """Return whether a text-entry control or modal dialog currently holds focus."""
+    if QApplication.activeModalWidget() is not None:
+        return True
+    focus = QApplication.focusWidget()
+    if isinstance(focus, (QLineEdit, QPlainTextEdit, QAbstractSpinBox)):
+        return True
+    return isinstance(focus, QTextEdit) and not focus.isReadOnly()
 
 
 class MainWindow(QMainWindow):
@@ -54,6 +70,7 @@ class MainWindow(QMainWindow):
         self._board = BoardWidget(self)
         self._move_tree = MoveTreeWidget(self)
         self._engine_panel = EnginePanel(self, config_path=config_path)
+        self._variation_chooser = VariationChooserPopup(self)
 
         self._right_splitter = QSplitter(Qt.Orientation.Vertical, self)
         self._right_splitter.setChildrenCollapsible(True)
@@ -90,6 +107,8 @@ class MainWindow(QMainWindow):
         self._board.move_requested.connect(self._on_move_requested)
         self._board.annotations_changed.connect(self._on_annotations_changed)
         self._board.flipped_changed.connect(self._engine_panel.set_board_flipped)
+        self._board.flipped_changed.connect(self._move_tree.set_board_flipped)
+        self._board.flipped_changed.connect(self._variation_chooser.set_board_flipped)
         self._move_tree.node_selected.connect(self._on_node_selected)
         self._move_tree.comment_edited.connect(self._on_comment_edited)
         self._move_tree.nag_toggled.connect(self._on_nag_toggled)
@@ -98,7 +117,14 @@ class MainWindow(QMainWindow):
         self._engine_panel.insert_pv_prefix_requested.connect(self._on_insert_pv_prefix_requested)
         self._engine_panel.best_move_arrow_changed.connect(self._on_best_move_arrow_changed)
         self._engine_panel.threat_arrow_changed.connect(self._on_threat_arrow_changed)
+        self._variation_chooser.variation_chosen.connect(self._on_variation_chosen)
         self._engine_panel.set_board_flipped(self._board.is_flipped)
+        self._move_tree.set_board_flipped(self._board.is_flipped)
+        self._variation_chooser.set_board_flipped(self._board.is_flipped)
+
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
 
         self._refresh_all(rebuild_tree=True)
 
@@ -277,12 +303,109 @@ class MainWindow(QMainWindow):
             return self._on_save()
         return choice == QMessageBox.StandardButton.Discard
 
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        """Handle outside clicks and keyboard shortcuts while the variation chooser is open.
+
+        Leaves all keys untouched when a text-entry widget or modal dialog has focus.
+
+        :param watched: Target ``QObject`` receiving the event.
+        :param event: Incoming Qt event.
+        :returns: ``True`` if the event was consumed, else parent filter result.
+        """
+        if not self._variation_chooser.isVisible():
+            return super().eventFilter(watched, event)
+
+        ev_type = event.type()
+        if ev_type == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+            global_pt = event.globalPosition().toPoint()
+            if not self._variation_chooser.contains_global_pos(global_pt):
+                self._variation_chooser.hide_chooser()
+            return False
+
+        if ev_type in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress) and isinstance(
+            event, QKeyEvent
+        ):
+            if not self.isActiveWindow() or _is_text_or_modal_focused():
+                return False
+            mods = event.modifiers()
+            if mods & (
+                Qt.KeyboardModifier.ControlModifier
+                | Qt.KeyboardModifier.AltModifier
+                | Qt.KeyboardModifier.MetaModifier
+            ):
+                return False
+
+            key = event.key()
+            handled_keys = (
+                Qt.Key.Key_Right,
+                Qt.Key.Key_Left,
+                Qt.Key.Key_Up,
+                Qt.Key.Key_Down,
+                Qt.Key.Key_Return,
+                Qt.Key.Key_Enter,
+                Qt.Key.Key_Escape,
+                Qt.Key.Key_Home,
+                Qt.Key.Key_End,
+            )
+            is_digit = Qt.Key.Key_1 <= key <= Qt.Key.Key_9
+            if key not in handled_keys and not is_digit:
+                return False
+
+            if ev_type == QEvent.Type.ShortcutOverride:
+                event.accept()
+                return True
+
+            if key in (Qt.Key.Key_Right, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self._on_variation_chosen(self._variation_chooser.selected_node())
+            elif key == Qt.Key.Key_Up:
+                self._variation_chooser.move_selection(-1)
+            elif key == Qt.Key.Key_Down:
+                self._variation_chooser.move_selection(1)
+            elif key == Qt.Key.Key_Escape:
+                self._variation_chooser.hide_chooser()
+            elif key == Qt.Key.Key_Left:
+                self._variation_chooser.hide_chooser()
+                self._on_go_prev()
+            elif key == Qt.Key.Key_Home:
+                self._variation_chooser.hide_chooser()
+                self._on_go_start()
+            elif key == Qt.Key.Key_End:
+                self._variation_chooser.hide_chooser()
+                self._on_go_end()
+            elif is_digit:
+                choice_num = key - Qt.Key.Key_0
+                chosen = resolve_variation_choice(
+                    self._document.active_session.current_node,
+                    choice_num,
+                )
+                self._on_variation_chosen(chosen)
+            return True
+
+        return super().eventFilter(watched, event)
+
+    def changeEvent(self, event: QEvent) -> None:
+        """Dismiss floating popups when the main window loses focus.
+
+        :param event: Incoming Qt change event.
+        """
+        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+            self._move_tree.hide_preview()
+            self._engine_panel.hide_preview()
+            self._variation_chooser.hide_chooser()
+        super().changeEvent(event)
+
     def closeEvent(self, event: QCloseEvent) -> None:
         """Prompt to save dirty edits and cleanly stop engine processes before exit.
 
         :param event: Qt close event.
         """
         if self._confirm_discard_changes():
+            self._variation_chooser.hide_chooser()
+            self._move_tree.hide_preview()
+            self._engine_panel.hide_preview()
+            app = QApplication.instance()
+            if app is not None:
+                app.removeEventFilter(self)
             self._engine_panel.shutdown()
             event.accept()
         else:
@@ -341,16 +464,19 @@ class MainWindow(QMainWindow):
         return True
 
     def _on_new_study(self) -> None:
+        self._variation_chooser.hide_chooser()
         if not self._confirm_discard_changes():
             return
         self._document.reset()
         self._refresh_all(rebuild_tree=True)
 
     def _on_new_game_in_study(self) -> None:
+        self._variation_chooser.hide_chooser()
         self._document.add_new_game()
         self._refresh_all(rebuild_tree=True)
 
     def _on_setup_position(self) -> None:
+        self._variation_chooser.hide_chooser()
         dialog = SetupBoardDialog(self._document.active_session.board(), self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -367,6 +493,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Loaded custom position as a new game in study.", 4000)
 
     def _on_open_pgn(self) -> None:
+        self._variation_chooser.hide_chooser()
         if not self._confirm_discard_changes():
             return
         file_path, _ = QFileDialog.getOpenFileName(
@@ -407,17 +534,20 @@ class MainWindow(QMainWindow):
     def _on_game_selected(self, index: int) -> None:
         if index == self._document.active_index:
             return
+        self._variation_chooser.hide_chooser()
         self._document.select_game(index)
         self._refresh_position(rebuild_tree=True)
         self._update_window_title()
 
     def _on_node_selected(self, node: object) -> None:
+        self._variation_chooser.hide_chooser()
         if not isinstance(node, chess.pgn.GameNode):
             return
         if self._document.active_session.go_to_node(node):
             self._refresh_position(rebuild_tree=False)
 
     def _on_move_requested(self, move: object) -> None:
+        self._variation_chooser.hide_chooser()
         if not isinstance(move, chess.Move):
             return
         session = self._document.active_session
@@ -515,19 +645,55 @@ class MainWindow(QMainWindow):
         elif pos_changed:
             self._refresh_position(rebuild_tree=False)
 
+    def _open_variation_chooser_for_current(self) -> None:
+        """Anchor and show the non-intrusive variation chooser for the active branch."""
+        session = self._document.active_session
+        top_left = self._move_tree.mapToGlobal(QPoint(0, 0))
+        anchor_rect = QRect(top_left, self._move_tree.size())
+        self._variation_chooser.show_for_node(
+            session.current_node,
+            anchor_rect=anchor_rect,
+            flipped=self._board.is_flipped,
+        )
+
+    def _on_variation_chosen(self, node: object) -> None:
+        """Navigate into the chosen variation and refresh/close the chooser."""
+        if not isinstance(node, chess.pgn.GameNode):
+            self._variation_chooser.hide_chooser()
+            return
+        session = self._document.active_session
+        if session.go_to_node(node):
+            self._refresh_position(rebuild_tree=False)
+        if len(session.current_node.variations) > 1:
+            self._open_variation_chooser_for_current()
+        else:
+            self._variation_chooser.hide_chooser()
+
     def _on_go_start(self) -> None:
+        self._variation_chooser.hide_chooser()
         if self._document.active_session.go_start():
             self._refresh_position(rebuild_tree=False)
 
     def _on_go_prev(self) -> None:
+        self._variation_chooser.hide_chooser()
         if self._document.active_session.go_backward():
             self._refresh_position(rebuild_tree=False)
 
     def _on_go_next(self) -> None:
-        if self._document.active_session.go_forward():
+        if self._variation_chooser.isVisible():
+            self._on_variation_chosen(self._variation_chooser.selected_node())
+            return
+        session = self._document.active_session
+        if len(session.current_node.variations) > 1:
+            self._open_variation_chooser_for_current()
+            return
+        if session.go_forward():
             self._refresh_position(rebuild_tree=False)
+            if len(session.current_node.variations) > 1:
+                self._open_variation_chooser_for_current()
 
     def _on_go_end(self) -> None:
+        self._variation_chooser.hide_chooser()
         if self._document.active_session.go_end():
             self._refresh_position(rebuild_tree=False)
 

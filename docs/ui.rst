@@ -16,10 +16,16 @@ Board Widget
 .. automodule:: chess_study.ui.board_widget
    :members:
 
-PV Hover Preview Popup
-----------------------
+Board Preview Popup
+-------------------
 
-.. automodule:: chess_study.ui.pv_preview
+.. automodule:: chess_study.ui.board_preview
+   :members:
+
+Variation Chooser Popup
+-----------------------
+
+.. automodule:: chess_study.ui.variation_chooser
    :members:
 
 Move Tree Widget
